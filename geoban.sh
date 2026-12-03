@@ -104,6 +104,8 @@ load_config() {
 
   COUNTRIES=${COUNTRIES,,}; COUNTRIES=${COUNTRIES//,/ }
   PROTECT=${PROTECT,,};     PROTECT=${PROTECT//,/ }
+  # each code once: a repeated code would define the same set twice
+  COUNTRIES=$(tr -s '[:space:]' '\n' <<<"$COUNTRIES" | awk 'NF && !seen[$0]++' | paste -sd ' ')
   [[ -n ${COUNTRIES// /} ]] || die "COUNTRIES is empty in $CONF"
   local cc p
   for p in $PROTECT; do check_code "$p" PROTECT; done
@@ -158,32 +160,111 @@ load_config() {
 }
 
 # ----------------------------------------------------------------- lists ----
-fetch_zone() { # $1 = country code, $2 = 4|6
-  local cc=$1 fam=$2 url
-  if [[ -n $LOCAL_DIR ]]; then
-    cat "$LOCAL_DIR/v$fam/$cc.zone"
-    return
-  fi
-  if [[ $fam == 4 ]]; then
-    # shellcheck disable=SC2059
-    url=$(printf "$URL4" "$cc")
-  else
-    # shellcheck disable=SC2059
-    url=$(printf "$URL6" "$cc")
-  fi
-  curl -fsS --retry 3 --connect-timeout 10 --max-time 120 "$url"
+# Every list is downloaded completely and checked before anything is built. One
+# bad list stops the whole run: a file cut in the middle of a line could turn
+# 1.2.3.0/24 into 1.2.3.0/2 and block a large part of the Internet.
+PARALLEL=4                # downloads at the same time
+TRIES=3                   # attempts per list
+WORK=""; PIDS=()
+
+cleanup() { # EXIT trap; uses globals only, it runs outside any function
+  local p
+  for p in "${PIDS[@]}"; do kill "$p" 2>/dev/null || true; done
+  [[ -z $WORK ]] || rm -rf -- "$WORK"
 }
 
-zone_list() { # $1 = country code, $2 = 4|6 ; prints its sorted unique CIDRs
-  local cc=$1 fam=$2 re out
+make_work() { # temporary directory, always removed on exit (also on Ctrl-C)
+  WORK=$(mktemp -d)
+  trap cleanup EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+}
+
+say() { printf 'geoban: %s\n' "$*" >&2; }   # progress: stderr, so 'print' output stays clean
+
+zone_url() { # $1 = country code, $2 = 4|6
+  # shellcheck disable=SC2059
+  if [[ $2 == 4 ]]; then printf "$URL4" "$1"; else printf "$URL6" "$1"; fi
+}
+
+fetch_job() { # $1 = url, $2 = file base; background job: leaves $2.zone + $2.ok, or $2.err
+  local url=$1 base=$2 try rc code cpid=""
+  trap '[[ -z $cpid ]] || kill "$cpid" 2>/dev/null; exit 1' TERM
+  for (( try = 1; try <= TRIES; try++ )); do
+    (( try == 1 )) || sleep 2
+    rm -f "$base.zone"                # never continue a partial file: start from zero
+    # HTTP/1.1: the server cut some HTTP/2 transfers short (curl error 92)
+    curl -fsS --http1.1 --connect-timeout 15 --speed-limit 100 --speed-time 30 --max-time 300 \
+      -o "$base.zone" -w '%{http_code}' "$url" >"$base.code" 2>"$base.err.tmp" &
+    cpid=$!
+    rc=0; wait "$cpid" || rc=$?
+    cpid=""
+    if (( rc == 0 )); then : >"$base.ok"; return 0; fi
+    code=$(cat "$base.code")
+    [[ $code == 404 ]] && break       # no such list: trying again will not help
+  done
+  mv "$base.err.tmp" "$base.err"
+}
+
+download_all() { # arguments: "cc fam" pairs; files end up in $WORK/<cc>.<fam>.zone
+  local -a queue=("$@") running=() next=()
+  local total=$# done_n=0 i=0 job base start=$SECONDS t0 shown=-1 tty=0 names
+  local -A pid_of=() began=()
+  [[ -t 2 ]] && tty=1
+  say "downloading $total country list(s), $PARALLEL at a time. This can take a few minutes, please wait."
+  while (( done_n < total )); do
+    while (( i < total && ${#running[@]} < PARALLEL )); do
+      job=${queue[i]}; i=$(( i + 1 ))
+      base="$WORK/${job% *}.${job#* }"
+      # 9>&-: a download must never hold the lock
+      fetch_job "$(zone_url "${job% *}" "${job#* }")" "$base" 9>&- &
+      pid_of[$job]=$!; PIDS+=("$!"); began[$job]=$SECONDS
+      running+=("$job")
+    done
+    next=()
+    for job in "${running[@]}"; do
+      if kill -0 "${pid_of[$job]}" 2>/dev/null; then next+=("$job"); continue; fi
+      wait "${pid_of[$job]}" || true
+      base="$WORK/${job% *}.${job#* }"
+      (( tty )) && printf '\r\033[K' >&2
+      if [[ ! -e $base.ok ]]; then
+        die "download failed: ${job% *} IPv${job#* } ($(tail -n 1 "$base.err" 2>/dev/null || echo 'job was killed')); nothing was changed"
+      fi
+      done_n=$(( done_n + 1 )); t0=${began[$job]}
+      say "[$done_n/$total] ${job% *} IPv${job#* } downloaded ($(wc -l <"$base.zone") ranges, $(( SECONDS - t0 )) s)"
+    done
+    running=("${next[@]}")
+    (( done_n < total )) || break
+    if (( tty && SECONDS != shown )); then   # terminal only: a live line, so it never looks stuck
+      shown=$SECONDS; names=""
+      for job in "${running[@]}"; do names+=" ${job/ /\/v}"; done
+      printf '\r\033[Kgeoban: %s/%s done, %s s, downloading:%s' "$done_n" "$total" "$(( SECONDS - start ))" "$names" >&2
+    fi
+    sleep 0.2
+  done
+  PIDS=()
+  say "all lists downloaded in $(( SECONDS - start )) s"
+}
+
+zone_list() { # $1 = country code, $2 = 4|6, $3 = file ; prints its sorted unique CIDRs
+  local cc=$1 fam=$2 file=$3 re min bad
+  local what="IPv$fam list for '$cc'"
+  [[ -s $file ]] || die "$what is missing or empty; nothing was changed"
+  # no newline at the end = the last line may be cut
+  [[ -z $(tail -c 1 "$file") ]] || die "$what is incomplete (last line has no end); nothing was changed"
   if [[ $fam == 4 ]]; then
-    re='^([0-9]{1,3}\.){3}[0-9]{1,3}/[0-9]{1,2}$'
+    re='^([0-9]{1,3}\.){3}[0-9]{1,3}/([0-9]|[12][0-9]|3[0-2])$'; min=8
   else
-    re='^[0-9a-fA-F:]+/[0-9]{1,3}$'
+    re='^[0-9a-fA-F:]*:[0-9a-fA-F:]*/([0-9]|[1-9][0-9]|1[01][0-9]|12[0-8])$'; min=16
   fi
-  out=$(fetch_zone "$cc" "$fam" 2>/dev/null | tr -d '\r' | grep -E "$re" | sort -u || true)
-  [[ -n $out ]] || die "no IPv$fam ranges for '$cc' (wrong code or download problem); nothing was changed"
-  printf '%s\n' "$out"
+  # comments and empty lines are fine, anything else must be a network
+  # no early exit in these pipes: with pipefail, SIGPIPE would look like "no bad line"
+  # (grep for the pattern: mawk, the default awk on Ubuntu 24.04, has no {1,3})
+  bad=$(tr -d '\r' <"$file" | { grep -vE "$re" || true; } | awk '!/^[ \t]*(#.*)?$/ && !n++ { print }')
+  [[ -z $bad ]] || die "$what has an invalid line: '${bad:0:60}'; nothing was changed"
+  bad=$(tr -d '\r' <"$file" | awk -F/ -v min="$min" '!/^[ \t]*(#.*)?$/ && $2 + 0 < min && !n++ { print }')
+  [[ -z $bad ]] || die "$what has an implausibly large network: $bad; nothing was changed"
+  tr -d '\r' <"$file" | grep -E "$re" | sort -u || die "$what has no networks; nothing was changed"
 }
 
 # --------------------------------------------------------------- ruleset ----
@@ -250,18 +331,29 @@ build() { # uses V4/V6 (per country) and PREV (old counter values, may be empty)
   printf '  }\n}\n'
 }
 
-prepare() { # fills V4[cc], V6[cc]
-  local cc
+prepare() { # fills V4[cc], V6[cc]; call make_work first
+  local cc fam job file
+  local -a jobs=()
   for cc in $COUNTRIES; do
-    V4[$cc]=$(zone_list "$cc" 4)
-    [[ $IPV6 == yes ]] && V6[$cc]=$(zone_list "$cc" 6)
+    jobs+=("$cc 4")
+    [[ $IPV6 == yes ]] && jobs+=("$cc 6")
   done
-  return 0
+  if [[ -z $LOCAL_DIR ]]; then
+    need curl
+    download_all "${jobs[@]}"
+  fi
+  say "checking lists..."
+  for job in "${jobs[@]}"; do
+    cc=${job% *}; fam=${job#* }
+    if [[ -n $LOCAL_DIR ]]; then file="$LOCAL_DIR/v$fam/$cc.zone"; else file="$WORK/$cc.$fam.zone"; fi
+    if [[ $fam == 4 ]]; then V4[$cc]=$(zone_list "$cc" 4 "$file"); else V6[$cc]=$(zone_list "$cc" 6 "$file"); fi
+  done
 }
 
 # -------------------------------------------------------------- commands ----
 cmd_print() {
   load_config
+  make_work
   prepare
   build
 }
@@ -271,20 +363,19 @@ cmd_apply() {
   exec 9>"$LOCK"
   flock -n 9 || die "another geoban run is in progress"
   load_config
-  [[ -n $LOCAL_DIR ]] || need curl
+  make_work
   prepare
 
-  # globals, not locals: the EXIT trap runs after this function has returned
-  TMP_LIVE=$(mktemp); TMP_BOOT=$(mktemp)
-  trap 'rm -f -- "${TMP_LIVE:-}" "${TMP_BOOT:-}"' EXIT
-  build > "$TMP_BOOT"              # boot copy: counters start at zero after a reboot
+  local live="$WORK/live.nft" boot="$WORK/boot.nft"
+  say "loading rules..."
+  build > "$boot"              # boot copy: counters start at zero after a reboot
   read_counters
-  build > "$TMP_LIVE"              # live copy: keeps the per-country counts across refreshes
+  build > "$live"              # live copy: keeps the per-country counts across refreshes
 
-  nft -c -f "$TMP_LIVE" || die "generated ruleset failed validation; nothing was changed"
-  nft -f "$TMP_LIVE"    || die "loading the ruleset failed"     # atomic: all or nothing
+  nft -c -f "$live" || die "generated ruleset failed validation; nothing was changed"
+  nft -f "$live"    || die "loading the ruleset failed"     # atomic: all or nothing
   mkdir -p "$STATE_DIR"
-  install -m 600 "$TMP_BOOT" "$RULES"                           # reloaded at boot by geoban.service
+  install -m 600 "$boot" "$RULES"                           # reloaded at boot by geoban.service
 
   # after 'geoban remove' the units are disabled; apply turns them back on
   # (only when the installer created them, so test runs never touch systemd)

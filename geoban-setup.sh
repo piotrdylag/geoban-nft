@@ -334,5 +334,5 @@ Done.
 
 Now test from OUTSIDE your network (for example a phone on mobile data) and check
 that your payment, shipping and monitoring callbacks still work.
-Failed list downloads never change the active rules, so weekly refreshes are safe.
+If a list download fails or is incomplete, the active rules stay as they are.
 EOF

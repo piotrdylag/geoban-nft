@@ -1,4 +1,8 @@
+<p align="center"><img src="assets/logo.png" alt="geoban logo" width="200"></p>
+
 # geoban-nft
+
+**Tested on Ubuntu 24.04.**
 
 Block whole countries with **nftables**: all traffic, or only chosen TCP ports. Country lists go into
 kernel interval sets, so blocked clients are dropped before Apache, nginx, PHP
@@ -73,6 +77,9 @@ it installs the command and units without asking the questions again.
 | `geoban countries [name]` | list or search country codes, e.g. `geoban countries korea` |
 | `geoban --help` / `--version` | help, installed version |
 
+`apply` and `print` download four lists at a time and show progress. Expect from a few
+seconds to a few minutes, depending on the number of countries and the download server.
+
 Change settings: `sudo vim /etc/geoban/geoban.conf && sudo geoban apply`.
 
 ## Statistics
@@ -111,8 +118,9 @@ Manual rollback: `sudo nft delete table inet geoban`.
 - `ct state established,related` is accepted first, so replies to connections
   the server opens itself (APIs, mirrors, DNS) and already-open sessions survive.
 - `ALLOW` addresses are accepted before any block rule.
-- The ruleset is validated with `nft -c` and loaded atomically; a failed or empty
-  download changes nothing.
+- The ruleset is validated with `nft -c` and loaded atomically.
+- Every list must download completely and contain only valid networks of a plausible
+  size. If one list fails (after 3 attempts), nothing is changed.
 - Uses its own table (`inet geoban`), so it does not touch UFW, CrowdSec or Docker rules.
 - Config must be root-owned and not group/other writable (it is sourced as shell).
 
@@ -134,8 +142,9 @@ shipping callback IPs. Test from outside your network (e.g. phone on mobile data
   `count` and `drop` modes, IPv4 + IPv6 blocking, `ALLOW`, port mode, per-country
   counters, boot file reload, `remove`, real ipdeny downloads (cn + ru, ~24,500 ranges,
   loads in ~0.1 s).
-- Not yet tested: `geoban-setup.sh` end to end and the systemd units on a real server.
-  Reports from Ubuntu 24.04 / Debian 12 / EL are welcome.
+- Ubuntu 24.04 (public VPS): `geoban-setup.sh`, real traffic from several countries in
+  `count` mode.
+- Not yet tested: boot ordering across a reboot. Reports from Debian 12 / EL are welcome.
 
 ## Data
 
