@@ -1,8 +1,12 @@
-<p align="center"><img src="assets/logo.png" alt="geoban logo" width="200"></p>
+<p align="center">
+  <img src="assets/logo.png" alt="geoban logo" width="400">
+</p>
 
-# geoban-nft
+<h1 align="center">GeoBan Country Blocker</h1>
 
-**Tested on Ubuntu 24.04.**
+<p align="center">
+  Block whole countries with nftables on Linux servers
+</p>
 
 Block whole countries with **nftables**: all traffic, or only chosen TCP ports. Country lists go into
 kernel interval sets, so blocked clients are dropped before Apache, nginx, PHP
@@ -10,6 +14,15 @@ or sshd ever see them: no proxy, no per-request CPU cost, no log files.
 
 Built for bot floods that arrive as thousands of IPs sending one request each,
 which per-IP tools such as fail2ban or CrowdSec scenarios never catch.
+
+## Tested on
+
+| OS | Environment | What was tested |
+|---|---|---|
+| Ubuntu 24.04 | public VPS | installer, `count` mode with real traffic from several countries |
+| Ubuntu 26.04 | WSL, network namespaces | `apply`, `count`, `drop`, `remove`, IPv4 + IPv6, `ALLOW`, port mode, counters, boot file reload, broken downloads |
+
+Not yet tested: boot ordering across a reboot, Debian 12, EL. Reports are welcome.
 
 ## Quick start
 
@@ -135,16 +148,6 @@ shipping callback IPs. Test from outside your network (e.g. phone on mobile data
   set `IPV6="yes"`, otherwise blocked countries can still connect over IPv6.
 - Only the host's own traffic (nftables `input` hook) is filtered. Ports published
   by Docker containers go through `forward` and are **not** blocked.
-
-## Tested
-
-- Ubuntu 26.04 (WSL, nftables 1.1.6), in isolated network namespaces: `apply`,
-  `count` and `drop` modes, IPv4 + IPv6 blocking, `ALLOW`, port mode, per-country
-  counters, boot file reload, `remove`, real ipdeny downloads (cn + ru, ~24,500 ranges,
-  loads in ~0.1 s).
-- Ubuntu 24.04 (public VPS): `geoban-setup.sh`, real traffic from several countries in
-  `count` mode.
-- Not yet tested: boot ordering across a reboot. Reports from Debian 12 / EL are welcome.
 
 ## Data
 
