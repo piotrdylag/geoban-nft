@@ -32,6 +32,19 @@ MODE="count"
 # server is reachable over IPv6 (has a public IPv6 address / AAAA record).
 IPV6="no"
 
+# yes = keep a list of the source addresses that matched (blocked or counted);
+# show it with: sudo geoban ips
+# The list is /var/log/geoban/ips.txt, readable by root only: one line per address
+# (IPv6: per /64), saved every 10 minutes. IP addresses are personal data (GDPR).
+TRACK_IPS="no"
+
+# Hours to keep an address after its last packet (1-720).
+TRACK_HOURS="24"
+
+# Most addresses to keep (64-262144). Limits RAM and the file size: 16384 needs
+# roughly 10 MB of RAM and a 1.3 MB file when full. A full list never stops blocking.
+TRACK_MAX="16384"
+
 # ---- advanced, rarely needed -------------------------------------------------
 # Download URLs for the country lists; %s is replaced by the country code.
 #URL4='https://www.ipdeny.com/ipblocks/data/countries/%s.zone'

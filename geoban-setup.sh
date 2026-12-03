@@ -54,7 +54,8 @@ if (( UNINSTALL )); then
     echo "Removed the live rules (table inet geoban)."
   fi
   if command -v systemctl >/dev/null 2>&1; then
-    systemctl disable --now geoban.service geoban-update.timer >/dev/null 2>&1 || true
+    systemctl disable --now geoban.service geoban-update.timer geoban-ips.timer >/dev/null 2>&1 || true
+    systemctl disable --now geoban-ips-shutdown.service >/dev/null 2>&1 || true
   fi
   if [[ -e $BIN ]] && ! is_ours "$BIN"; then
     echo "Left $BIN alone: it is not geoban from this project."
@@ -62,7 +63,10 @@ if (( UNINSTALL )); then
     rm -f -- "$BIN"
   fi
   rm -f -- "$COMPLETION" "$CONF_DIR/geoban.nft" \
-    "$UNIT_DIR/geoban.service" "$UNIT_DIR/geoban-update.service" "$UNIT_DIR/geoban-update.timer"
+    "$UNIT_DIR/geoban.service" "$UNIT_DIR/geoban-update.service" "$UNIT_DIR/geoban-update.timer" \
+    "$UNIT_DIR/geoban-ips.service" "$UNIT_DIR/geoban-ips.timer" "$UNIT_DIR/geoban-ips-shutdown.service" \
+    /var/log/geoban/ips.txt /var/log/geoban/.ips.new
+  rmdir /var/log/geoban 2>/dev/null || true
   command -v systemctl >/dev/null 2>&1 && systemctl daemon-reload
   echo "Removed $BIN, its completion and the systemd units."
   echo "Kept $CONF - delete $CONF_DIR manually if you don't need it."
@@ -319,14 +323,55 @@ Persistent=true
 WantedBy=timers.target
 EOF
 
+# IP list (TRACK_IPS): 'geoban apply' enables or disables these units
+cat > $UNIT_DIR/geoban-ips.service <<EOF
+[Unit]
+Description=Save the geoban IP list
+
+[Service]
+Type=oneshot
+ExecStart=$BIN save-ips
+# runs every 10 minutes: keep the journal quiet, but show warnings and errors
+SyslogLevel=notice
+LogLevelMax=notice
+EOF
+
+cat > $UNIT_DIR/geoban-ips.timer <<'EOF'
+[Unit]
+Description=Save the geoban IP list every 10 minutes
+
+[Timer]
+OnActiveSec=10min
+OnUnitActiveSec=10min
+
+[Install]
+WantedBy=timers.target
+EOF
+
+cat > $UNIT_DIR/geoban-ips-shutdown.service <<EOF
+[Unit]
+Description=Save the geoban IP list at shutdown
+RequiresMountsFor=/var/log/geoban
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/true
+ExecStop=$BIN save-ips
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+systemctl daemon-reload            # before apply: it enables units
 "$BIN" apply
-systemctl daemon-reload
 systemctl enable --now geoban.service geoban-update.timer >/dev/null
 
 cat <<EOF
 
 Done.
   see counters   : sudo geoban status
+  list IPs       : sudo geoban ips         (needs TRACK_IPS="yes")
   change settings: sudo vim $CONF && sudo geoban apply
   pause blocking : sudo geoban remove      (re-enable: sudo geoban apply)
   uninstall      : sudo bash geoban-setup.sh --uninstall

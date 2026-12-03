@@ -3,7 +3,7 @@
 #
 # Design: country lists go into nftables interval sets, so the kernel matches a
 # packet with a tree lookup. Blocked clients are dropped before Apache/PHP ever
-# see the connection. No proxy, no per-request cost, no log files.
+# see the connection. No proxy, no per-request cost, no per-packet logs.
 #
 # Usage: sudo geoban <command>
 #
@@ -11,8 +11,11 @@
 #   apply      download lists, validate, load rules now, save them for boot
 #   print      build the ruleset and print it (nothing is changed)
 #   status     per-country counters: new connections dropped (or counted)
-#   remove     delete the rules and disable the boot/update units (pause;
+#   remove     delete the rules and the IP list, disable the units (pause;
 #              'apply' loads the rules and enables the units again)
+#   ips [cc] [--plain]
+#              source addresses seen in the last TRACK_HOURS (needs TRACK_IPS="yes"),
+#              most hits first; --plain prints only the addresses
 #   countries [name]
 #              list country codes, or search them: geoban countries korea
 #
@@ -29,6 +32,9 @@
 #   IPV6="no"                 # yes = also block IPv6 ranges
 #   URL4='https://www.ipdeny.com/ipblocks/data/countries/%s.zone'
 #   URL6='https://www.ipdeny.com/ipv6/ipaddresses/blocks/%s.zone'
+#   TRACK_IPS="no"            # yes = keep a list of matched source IPs (personal data!)
+#   TRACK_HOURS="24"          # forget an address this long after its last packet
+#   TRACK_MAX="16384"         # most addresses to keep (limits RAM and file size)
 #   LOCAL_DIR=""              # offline: read $LOCAL_DIR/v4/<cc>.zone and v6/<cc>.zone
 #
 # Country data: ipdeny.com (free). Be considerate: refresh weekly, not every minute.
@@ -92,7 +98,7 @@ load_config() {
   COUNTRIES=""; PROTECT=""; PORTS="all"; ALLOW=""; MODE="drop"; IPV6="no"
   URL4='https://www.ipdeny.com/ipblocks/data/countries/%s.zone'
   URL6='https://www.ipdeny.com/ipv6/ipaddresses/blocks/%s.zone'
-  LOCAL_DIR=""
+  LOCAL_DIR=""; TRACK_IPS="no"; TRACK_HOURS="24"; TRACK_MAX="16384"
 
   [[ -r $CONF ]] || die "config not found or unreadable: $CONF"
   # the config is sourced as shell code, so it must not be writable by others
@@ -140,11 +146,17 @@ load_config() {
   fi
 
   case $MODE in
-    drop)  ACTION=" drop" ;;
-    count) ACTION="" ;;
+    drop)  ACTION=" drop"; TRACK_JUMP="goto"; TRACK_PREFIX="drop" ;;
+    count) ACTION="";      TRACK_JUMP="jump"; TRACK_PREFIX="seen" ;;
     *) die "MODE must be 'drop' or 'count'" ;;
   esac
   case $IPV6 in yes|no) ;; *) die "IPV6 must be 'yes' or 'no'" ;; esac
+
+  case $TRACK_IPS in yes|no) ;; *) die "TRACK_IPS must be 'yes' or 'no'" ;; esac
+  [[ $TRACK_HOURS =~ ^[1-9][0-9]{0,2}$ ]] || die "TRACK_HOURS must be 1-720"
+  (( TRACK_HOURS <= 720 )) || die "TRACK_HOURS must be 1-720"
+  [[ $TRACK_MAX =~ ^[1-9][0-9]{0,6}$ ]] || die "TRACK_MAX must be 64-262144"
+  (( TRACK_MAX >= 64 && TRACK_MAX <= 262144 )) || die "TRACK_MAX must be 64-262144"
 
   A4=(); A6=()
   local a
@@ -279,6 +291,16 @@ emit_set() { # $1 name, $2 type, $3 elements (may contain newlines, may be empty
   printf '  }\n'
 }
 
+# The update is its own rule: when the set is full it only ends that rule, and the
+# drop in the next rule still happens.
+emit_track() { # $1 = 4|6, $2 = maximum entries, $3 = key
+  printf '  set track%s {\n    type ipv%s_addr\n    size %s\n    flags dynamic,timeout\n    timeout %sh\n    counter\n  }\n' \
+    "$1" "$1" "$2" "$TRACK_HOURS"
+  printf '  chain %s%s {\n    update @track%s { %s }\n' "$TRACK_PREFIX" "$1" "$1" "$3"
+  [[ $TRACK_PREFIX == drop ]] && printf '    drop\n'
+  printf '  }\n'
+}
+
 commas() { sed '$!s/$/,/'; } # comma after every line except the last
 
 declare -A V4=() V6=() PREV=()
@@ -325,6 +347,18 @@ build() { # uses V4/V6 (per country) and PREV (old counter values, may be empty)
       emit_set "block6_$cc" ipv6_addr "$(printf '%s\n' "${V6[$cc]}" | commas)"
     fi
   done
+  local act4=$ACTION act6=$ACTION
+  if [[ $TRACK_IPS == yes ]]; then
+    # one entry per address (IPv6: per /64). TRACK_MAX is shared by both families.
+    local max4=$TRACK_MAX max6=$(( TRACK_MAX / 4 ))
+    if [[ $IPV6 == yes ]]; then max4=$(( TRACK_MAX - max6 )); fi
+    emit_track 4 "$max4" 'ip saddr'
+    act4=" $TRACK_JUMP ${TRACK_PREFIX}4"
+    if [[ $IPV6 == yes ]]; then
+      emit_track 6 "$max6" 'ip6 saddr and ffff:ffff:ffff:ffff::'
+      act6=" $TRACK_JUMP ${TRACK_PREFIX}6"
+    fi
+  fi
   printf '  chain input {\n'
   printf '    type filter hook input priority -150; policy accept;\n'
   # replies to connections this host opened (APIs, mirrors, DNS) must pass,
@@ -333,9 +367,9 @@ build() { # uses V4/V6 (per country) and PREV (old counter values, may be empty)
   printf '    %sip saddr @allow4 accept\n' "$MATCH"
   printf '    %sip6 saddr @allow6 accept\n' "$MATCH"
   for cc in $COUNTRIES; do
-    printf '    %sip saddr @block4_%s %s%s\n' "$MATCH" "$cc" "$(counter_for "4 $cc")" "$ACTION"
+    printf '    %sip saddr @block4_%s %s%s\n' "$MATCH" "$cc" "$(counter_for "4 $cc")" "$act4"
     if [[ $IPV6 == yes ]]; then
-      printf '    %sip6 saddr @block6_%s %s%s\n' "$MATCH" "$cc" "$(counter_for "6 $cc")" "$ACTION"
+      printf '    %sip6 saddr @block6_%s %s%s\n' "$MATCH" "$cc" "$(counter_for "6 $cc")" "$act6"
     fi
   done
   printf '  }\n}\n'
@@ -358,6 +392,171 @@ prepare() { # fills V4[cc], V6[cc]; call make_work first
     if [[ -n $LOCAL_DIR ]]; then file="$LOCAL_DIR/v$fam/$cc.zone"; else file="$WORK/$cc.$fam.zone"; fi
     if [[ $fam == 4 ]]; then V4[$cc]=$(zone_list "$cc" 4 "$file"); else V6[$cc]=$(zone_list "$cc" 6 "$file"); fi
   done
+}
+
+# --------------------------------------------------------------- IP list ----
+# nftables cannot write files, so the kernel collects source addresses in small
+# sets (one entry per address, hard size limit) and 'save-ips' (timer, every 10
+# minutes) merges them into one text file that is replaced, never appended to.
+IPS_DIR="${GEOBAN_LOG_DIR:-/var/log/geoban}"
+IPS_FILE="$IPS_DIR/ips.txt"
+MIN_FREE_KB=204800        # do not write below 200 MB of free disk space
+
+iso_time() { date -u -d "@$1" +%Y-%m-%dT%H:%M:%SZ; }
+
+live_ips() { # prints the live tracking sets; fails if tracking is not loaded
+  local out
+  out=$(nft list set inet "$TABLE" track4 2>/dev/null) || return 1
+  printf '%s\n' "$out"
+  nft list set inet "$TABLE" track6 2>/dev/null || true
+}
+
+# $1 = ranges (saved ruleset), $2 = live sets, $3 = saved list; any may be empty.
+# Prints "ip country hits first_seen last_seen", newest first, without entries
+# older than TRACK_HOURS and at most TRACK_MAX lines.
+merge_ips() {
+  local now cutoff
+  now=$(date +%s); cutoff=$(iso_time $(( now - TRACK_HOURS * 3600 )))
+  awk -v now="$now" -v cutoff="$cutoff" '
+    function hex(s,  i, n) {
+      n = 0; s = tolower(s)
+      for (i = 1; i <= length(s); i++) n = n * 16 + index("0123456789abcdef", substr(s, i, 1)) - 1
+      return n
+    }
+    function secs(s,  n, t) {                # 1d2h3m4s5ms -> seconds
+      t = 0; sub(/[0-9]+ms$/, "", s)
+      while (match(s, /^[0-9]+[dhms]/)) {
+        n = substr(s, 1, RLENGTH - 1); u = substr(s, RLENGTH, 1)
+        t += n * (u == "d" ? 86400 : u == "h" ? 3600 : u == "m" ? 60 : 1)
+        s = substr(s, RLENGTH + 1)
+      }
+      return t
+    }
+    function iso(t,  d, s, z, e, doe, yoe, doy, mp, y, m) {   # epoch -> UTC (no strftime in every awk)
+      d = int(t / 86400); s = t - d * 86400; z = d + 719468
+      e = int(z / 146097); doe = z - e * 146097
+      yoe = int((doe - int(doe / 1460) + int(doe / 36524) - int(doe / 146096)) / 365)
+      doy = doe - (365 * yoe + int(yoe / 4) - int(yoe / 100)); mp = int((5 * doy + 2) / 153)
+      d = doy - int((153 * mp + 2) / 5) + 1; m = mp < 10 ? mp + 3 : mp - 9
+      y = yoe + e * 400 + (m <= 2)
+      return sprintf("%04d-%02d-%02dT%02d:%02d:%02dZ", y, m, d, int(s / 3600), int(s % 3600 / 60), s % 60)
+    }
+    function parse(ip,  a, n, p, q, i, k, g) {   # sets HI, LO: first 64 bits (IPv4: HI only)
+      LO = 0
+      if (index(ip, ":") == 0) { split(ip, a, "."); HI = ((a[1] * 256 + a[2]) * 256 + a[3]) * 256 + a[4]; return 4 }
+      for (i = 1; i <= 8; i++) g[i] = 0
+      k = index(ip, "::")
+      n = split(k ? substr(ip, 1, k - 1) : ip, p, ":")
+      for (i = 1; i <= n; i++) g[i] = hex(p[i])
+      if (k) { n = split(substr(ip, k + 2), q, ":"); for (i = 1; i <= n; i++) g[8 - n + i] = hex(q[i]) }
+      HI = g[1] * 65536 + g[2]; LO = g[3] * 65536 + g[4]
+      return 6
+    }
+    function key(f, len) {
+      if (len > 32) return sprintf("%d/%d/%.0f/%.0f", f, len, HI, int(LO / 2 ^ (64 - len)))
+      return sprintf("%d/%d/%.0f", f, len, int(HI / 2 ^ (32 - len)))
+    }
+    function country(ip,  f, l, k) {
+      f = parse(ip)
+      for (l = 1; l <= 64; l++) if ((f, l) in has) { k = key(f, l); if (k in range) return range[k] }
+      return "--"
+    }
+    FNR == 1 { part++ }
+    part == 1 {                              # country ranges
+      if ($1 == "set") { cc = ($2 ~ /^block[46]_/) ? substr($2, 8) : ""; next }
+      if (cc != "" && index($1, "/")) {
+        sub(/,$/, "", $1); split($1, r, "/"); len = r[2] + 0; f = parse(r[1]); if (len > 64) len = 64
+        has[f, len] = 1; range[key(f, len)] = cc
+      }
+      next
+    }
+    part == 2 {                              # live sets, one element per comma
+      if ($1 == "timeout") { tmo = secs($2); next }
+      line = $0; sub(/.*elements = \{/, "", line); n = split(line, el, ",")
+      for (i = 1; i <= n; i++) {
+        m = split(el[i], w, " "); pk = ex = ""
+        for (j = 2; j < m; j++) { if (w[j] == "packets") pk = w[j + 1]; if (w[j] == "expires") ex = w[j + 1] }
+        if (pk == "" || ex == "") continue
+        ip = w[1]; pk += 0; if (pk < 1) pk = 1
+        t = now - tmo + secs(ex); if (t > now) t = now
+        c = country(ip); if (index(ip, ":")) ip = ip "/64"
+        hits[ip] += pk; cty[ip] = c; last[ip] = iso(t); first[ip] = last[ip]
+      }
+      next
+    }
+    /^#/ || NF != 5 || $1 !~ /^[0-9a-f.:]+(\/64)?$/ || $3 !~ /^[0-9]+$/ { next }   # saved list
+    $4 !~ /^[0-9]+-[0-9T:-]+Z$/ || $5 !~ /^[0-9]+-[0-9T:-]+Z$/ { next }
+    {
+      if (!($1 in hits) || cty[$1] == "--") cty[$1] = $2
+      hits[$1] += $3
+      if (!($1 in first) || $4 < first[$1]) first[$1] = $4
+      if (!($1 in last)  || $5 > last[$1])  last[$1] = $5
+    }
+    END { for (ip in hits) if (last[ip] >= cutoff) printf "%s %s %.0f %s %s\n", ip, cty[ip], hits[ip], first[ip], last[ip] }
+  ' <(awk '1; END { print "#" }' "$1") <(awk '1; END { print "#" }' "$2") <(awk '1; END { print "#" }' "$3") |
+    sort -k5,5r -k1,1 | awk -v max="$TRACK_MAX" 'NR <= max'
+}
+
+lock_ips() { exec 8>"$LOCK.ips"; flock -w 60 8 || die "the IP list is in use by another geoban run"; }
+unlock_ips() { exec 8>&-; }
+
+old_ips() { if [[ -f $IPS_FILE ]]; then echo "$IPS_FILE"; else echo /dev/null; fi; }
+old_rules() { if [[ -f $RULES ]]; then echo "$RULES"; else echo /dev/null; fi; }
+
+save_ips() { # live sets -> file; needs make_work. Never fails because of a full disk.
+  local free new="$IPS_DIR/.ips.new" have_live=0
+  ( umask 077; mkdir -p "$IPS_DIR" )
+  free=$(df -Pk "$IPS_DIR" | awk 'NR == 2 { print $4 }')
+  if (( free < MIN_FREE_KB )); then
+    say "warning: less than $(( MIN_FREE_KB / 1024 )) MB free, IP list not saved (blocking is not affected)"
+    return 0
+  fi
+  lock_ips
+  if live_ips >"$WORK/live_ips"; then have_live=1; else : >"$WORK/live_ips"; fi
+  if ! { printf '# ip country hits first_seen last_seen (UTC; kept for %s hours, written by geoban)\n' "$TRACK_HOURS"
+         merge_ips "$(old_rules)" "$WORK/live_ips" "$(old_ips)"; } >"$WORK/ips"; then
+    unlock_ips; die "could not merge the IP list"
+  fi
+  if ! cmp -s "$WORK/ips" "$IPS_FILE"; then
+    rm -f "$new"                                  # temp file next to the target: rename is atomic
+    if ! ( umask 077; cat "$WORK/ips" >"$new" && mv -f "$new" "$IPS_FILE" ); then
+      rm -f "$new"; unlock_ips
+      say "warning: could not write $IPS_FILE"
+      return 0
+    fi
+  fi
+  # saved: empty the live sets, so the same packets are not added again next time
+  if (( have_live )); then
+    nft flush set inet "$TABLE" track4
+    nft flush set inet "$TABLE" track6 2>/dev/null || true
+  fi
+  unlock_ips
+}
+
+cmd_save_ips() {
+  need_root; need nft; need flock; load_config; make_work
+  [[ $TRACK_IPS == yes || -e $IPS_FILE ]] || return 0
+  save_ips
+}
+
+cmd_ips() { # $1 = country code or "", $2 = 1 for plain output
+  need_root; need nft; need flock
+  load_config; make_work
+  [[ -z $1 ]] || check_code "$1" "the command"
+  lock_ips
+  if ! live_ips >"$WORK/live_ips"; then
+    : >"$WORK/live_ips"
+    [[ $TRACK_IPS == yes ]] || die "IP tracking is off: set TRACK_IPS=\"yes\" in $CONF and run: sudo geoban apply"
+    say "warning: tracking rules are not loaded (run: sudo geoban apply)"
+  fi
+  merge_ips "$(old_rules)" "$WORK/live_ips" "$(old_ips)" >"$WORK/all"
+  unlock_ips
+  awk -v c="$1" 'c == "" || $2 == c' "$WORK/all" | sort -k3,3nr -k5,5r >"$WORK/show"
+  if (( $2 )); then awk '{ print $1 }' "$WORK/show"; return 0; fi
+  printf '  %-24s %-8s %10s  %-20s  %s\n' "IP" "COUNTRY" "HITS" "FIRST SEEN (UTC)" "LAST SEEN (UTC)"
+  awk '{ f = substr($4, 1, 10) " " substr($4, 12, 8); l = substr($5, 1, 10) " " substr($5, 12, 8)
+         printf "  %-24s %-8s %10s  %-20s  %s\n", $1, $2, $3, f, l }' "$WORK/show"
+  printf '\n%s addresses seen in the last %s hours (blocked or counted).\n' "$(wc -l <"$WORK/show")" "$TRACK_HOURS"
 }
 
 # -------------------------------------------------------------- commands ----
@@ -383,6 +582,9 @@ cmd_apply() {
   build > "$live"              # live copy: keeps the per-country counts across refreshes
 
   nft -c -f "$live" || die "generated ruleset failed validation; nothing was changed"
+  # the old sets disappear with the old table, so save them first
+  # (subshell: a problem with the list must never stop the rules from loading)
+  if [[ $TRACK_IPS == yes ]]; then ( save_ips ) || say "warning: IP list not saved"; fi
   nft -f "$live"    || die "loading the ruleset failed"     # atomic: all or nothing
   mkdir -p "$STATE_DIR"
   install -m 600 "$boot" "$RULES"                           # reloaded at boot by geoban.service
@@ -396,6 +598,8 @@ cmd_apply() {
       || log "warning: could not enable geoban-update.timer (no weekly refresh)"
   fi
 
+  set_tracking
+
   local cc n4=0 n6=0
   for cc in $COUNTRIES; do
     n4=$(( n4 + $(printf '%s\n' "${V4[$cc]}" | wc -l) ))
@@ -404,6 +608,25 @@ cmd_apply() {
   log "active. countries: $COUNTRIES | IPv4 ranges: $n4 | IPv6 ranges: $n6 | ports: $PORTS | mode: $MODE"
   [[ $MODE == count ]] && log "count mode: nothing is blocked yet. Set MODE=\"drop\" and run apply again."
   return 0
+}
+
+set_tracking() { # the save timer follows TRACK_IPS; switching it off deletes the stored addresses
+  local unit
+  if [[ -e /etc/systemd/system/geoban-ips.timer ]] && command -v systemctl >/dev/null 2>&1; then
+    for unit in geoban-ips.timer geoban-ips-shutdown.service; do
+      if [[ $TRACK_IPS == yes ]]; then
+        systemctl enable -q --now "$unit" || log "warning: could not enable $unit (IP list is not saved)"
+      else
+        systemctl disable -q --now "$unit" 2>/dev/null || true
+      fi
+    done
+  fi
+  # last: stopping the shutdown unit saves the list once more
+  if [[ $TRACK_IPS == no ]]; then drop_ips; fi
+}
+
+drop_ips() { # delete the stored addresses (tracking off, or remove)
+  if [[ -e $IPS_FILE ]]; then rm -f -- "$IPS_FILE" "$IPS_DIR/.ips.new"; log "deleted the IP list $IPS_FILE"; fi
 }
 
 human() { # bytes -> 1.2 MB
@@ -441,7 +664,9 @@ cmd_remove() {
   rm -f "$RULES"
   if command -v systemctl >/dev/null 2>&1; then
     systemctl disable --now geoban.service geoban-update.timer >/dev/null 2>&1 || true
+    systemctl disable --now geoban-ips.timer geoban-ips-shutdown.service >/dev/null 2>&1 || true
   fi
+  drop_ips
   log "boot and update units disabled. Config kept at $CONF"
 }
 
@@ -449,11 +674,21 @@ if [[ ${1:-} == countries ]]; then
   [[ $# -le 2 ]] || die "usage: geoban countries [name]  (quote names with spaces)"
   cmd_countries "${2:-}"; exit
 fi
+if [[ ${1:-} == ips ]]; then
+  shift; cc=""; plain=0
+  for a in "$@"; do
+    if [[ $a == --plain ]]; then plain=1
+    elif [[ -z $cc && $a != -* ]]; then cc=${a,,}
+    else die "usage: geoban ips [country code] [--plain]"; fi
+  done
+  cmd_ips "$cc" "$plain"; exit
+fi
 [[ $# -le 1 ]] || die "too many arguments (see geoban --help)"
 case "${1:-}" in
   apply)         cmd_apply ;;
   print)         cmd_print ;;
   status)        cmd_status ;;
+  save-ips)      cmd_save_ips ;;         # used by the systemd units
   remove)        cmd_remove ;;
   -h|--help)     usage ;;
   --version)     echo "geoban $VERSION" ;;

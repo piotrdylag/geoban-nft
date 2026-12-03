@@ -10,7 +10,7 @@
 
 Block whole countries with **nftables**: all traffic, or only chosen TCP ports. Country lists go into
 kernel interval sets, so blocked clients are dropped before Apache, nginx, PHP
-or sshd ever see them: no proxy, no per-request CPU cost, no log files.
+or sshd ever see them: no proxy, no per-request CPU cost, no per-packet logs.
 
 Built for bot floods that arrive as thousands of IPs sending one request each,
 which per-IP tools such as fail2ban or CrowdSec scenarios never catch.
@@ -86,7 +86,8 @@ it installs the command and units without asking the questions again.
 | `sudo geoban apply` | download lists, validate, load rules, save for boot |
 | `sudo geoban print` | build and print the ruleset, change nothing |
 | `sudo geoban status` | per-country table of blocked (or counted) connections |
-| `sudo geoban remove` | delete rules, disable boot and update units (pause) |
+| `sudo geoban ips [cc] [--plain]` | list the source IPs that matched (needs `TRACK_IPS="yes"`) |
+| `sudo geoban remove` | delete rules and the IP list, disable the units (pause) |
 | `geoban countries [name]` | list or search country codes, e.g. `geoban countries korea` |
 | `geoban --help` / `--version` | help, installed version |
 
@@ -113,6 +114,30 @@ Only new connections are counted (established traffic is accepted first). The
 numbers survive `apply` and the weekly refresh; they reset at reboot, `remove` or a
 `MODE` change, so "dropped" never includes packets that were only counted.
 In `count` mode the same table shows what *would* be dropped.
+
+## IP list
+
+Off by default. Set `TRACK_IPS="yes"` in the config and run `sudo geoban apply`.
+
+```bash
+sudo geoban ips              # all source IPs of the last 24 hours, most hits first
+sudo geoban ips ru           # one country
+sudo geoban ips --plain      # only addresses, for scripts
+```
+
+The kernel collects the addresses in sets with a fixed size, and a timer merges them
+every 10 minutes into `/var/log/geoban/ips.txt` (root only). It cannot fill the disk:
+
+- one line per address (IPv6: per /64), however many packets it sends
+- an address is removed `TRACK_HOURS` (24) after its last packet
+- at most `TRACK_MAX` (16384) addresses; the file is replaced, never appended to
+- nothing is written when less than 200 MB of disk space is free
+
+When the sets are full, new addresses are not listed until the next save, but blocking
+continues. After a crash up to 10 minutes of data is lost; a normal reboot saves first.
+Turning tracking off, `remove` and uninstall delete the list. Source addresses of UDP
+packets can be forged, so check an address before you act on it. IP addresses are
+personal data under the GDPR.
 
 ## Update and uninstall
 
