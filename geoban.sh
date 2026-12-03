@@ -283,11 +283,21 @@ commas() { sed '$!s/$/,/'; } # comma after every line except the last
 
 declare -A V4=() V6=() PREV=()
 
+live_mode() { # $1 = rules of the live input chain -> drop | count
+  if grep -Eq '@block[46]_[a-z]{2} counter.* drop' <<<"$1"; then echo drop; else echo count; fi
+}
+
 read_counters() { # PREV["4 cn"]="packets bytes" from the live ruleset, if any
-  local fam cc pk by
+  local rules fam cc pk by
+  rules=$(nft list chain inet "$TABLE" input 2>/dev/null) || return 0
+  # a new MODE starts from zero, so "dropped" never includes packets only counted
+  if [[ $(live_mode "$rules") != "$MODE" ]]; then
+    log "mode changed to $MODE: counters start from zero"
+    return 0
+  fi
   while read -r fam cc pk by; do
     PREV["$fam $cc"]="$pk $by"
-  done < <(nft list chain inet "$TABLE" input 2>/dev/null | parse_counters)
+  done < <(parse_counters <<<"$rules")
 }
 
 parse_counters() { # rule lines on stdin -> "fam cc packets bytes"
@@ -403,13 +413,13 @@ human() { # bytes -> 1.2 MB
 
 cmd_status() {
   need_root; need nft
-  local rules mode="drop" what="dropped" cc pk by name tp=0 tb=0
+  local rules mode="drop" what="were dropped" cc pk by name tp=0 tb=0
   if ! rules=$(nft list chain inet "$TABLE" input 2>/dev/null); then
     echo "geoban is not active (start: sudo geoban apply)"
     return 1
   fi
-  grep -Eq '@block[46]_[a-z]{2} counter.* drop' <<<"$rules" || { mode="count"; what="would be dropped"; }
-  printf 'geoban is active, mode: %s. New connections %s since boot:\n\n' "$mode" "$what"
+  [[ $(live_mode "$rules") == drop ]] || { mode="count"; what="would be dropped"; }
+  printf 'geoban is active, mode: %s. New connections that %s:\n\n' "$mode" "$what"
   printf '  %-28s %12s %10s\n' "COUNTRY" "PACKETS" "BYTES"
   while read -r pk by cc; do
     name=$(iso_name "$cc" 2>/dev/null) || name=""
@@ -418,7 +428,7 @@ cmd_status() {
   done < <(parse_counters <<<"$rules" |
            awk '{ p[$2] += $3; b[$2] += $4 } END { for (c in p) print p[c], b[c], c }' | sort -k1,1nr -k3)
   printf '  %-28s %12s %10s\n\n' "total" "$tp" "$(human "$tb")"
-  echo "IPv4 + IPv6 combined. Counters reset at reboot or 'geoban remove', not at apply."
+  echo "IPv4 + IPv6 combined. Counters reset at reboot, 'geoban remove' or a MODE change, not at apply."
   echo "Raw rules: sudo nft list chain inet $TABLE input"
 }
 

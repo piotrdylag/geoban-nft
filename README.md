@@ -19,10 +19,10 @@ which per-IP tools such as fail2ban or CrowdSec scenarios never catch.
 
 | OS | Environment | What was tested |
 |---|---|---|
-| Ubuntu 24.04 | public VPS | installer, `count` mode with real traffic from several countries |
+| Ubuntu 24.04 | public VPS | installer, `count` mode with real traffic from several countries, `drop` mode (rules loaded, SSH access kept), weekly refresh through systemd, rules loaded after reboot |
 | Ubuntu 26.04 | WSL, network namespaces | `apply`, `count`, `drop`, `remove`, IPv4 + IPv6, `ALLOW`, port mode, counters, boot file reload, broken downloads |
 
-Not yet tested: boot ordering across a reboot, Debian 12, EL. Reports are welcome.
+Not yet tested: Debian 12, EL. Reports are welcome.
 
 ## Quick start
 
@@ -101,7 +101,7 @@ Every country has its own counter, so you can see which blocks are worth keeping
 
 ```
 $ sudo geoban status
-geoban is active, mode: drop. New connections dropped since boot:
+geoban is active, mode: drop. New connections that were dropped:
 
   COUNTRY                           PACKETS      BYTES
   cn  China                           18342     1.1 MB
@@ -110,7 +110,8 @@ geoban is active, mode: drop. New connections dropped since boot:
 ```
 
 Only new connections are counted (established traffic is accepted first). The
-numbers survive `apply` and the weekly refresh; they reset at reboot or `remove`.
+numbers survive `apply` and the weekly refresh; they reset at reboot, `remove` or a
+`MODE` change, so "dropped" never includes packets that were only counted.
 In `count` mode the same table shows what *would* be dropped.
 
 ## Update and uninstall
