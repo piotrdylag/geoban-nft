@@ -8,7 +8,10 @@
 # Usage: sudo geoban <command>
 #
 # Commands:
-#   apply      download lists, validate, load rules now, save them for boot
+#   apply [--refresh]
+#              load the rules now and save them for boot. Country lists are
+#              stored and reused for 7 days; --refresh downloads them all again
+#              (the weekly timer does that)
 #   print      build the ruleset and print it (nothing is changed)
 #   status     per-country counters: new connections dropped (or counted)
 #   remove     delete the rules and the IP list, disable the units (pause;
@@ -49,6 +52,11 @@ export LC_ALL=C
 CONF="${GEOBAN_CONF:-/etc/geoban/geoban.conf}"
 STATE_DIR="${GEOBAN_STATE_DIR:-/etc/geoban}"
 RULES="$STATE_DIR/geoban.nft"
+# checked country lists, reused by 'apply' so a config change needs no download
+CACHE_DIR="${GEOBAN_CACHE_DIR:-/var/lib/geoban/lists}"
+CACHE_DAYS=7              # younger lists are used without downloading
+STALE_DAYS=30             # if a download fails, a stored list up to this age is used instead
+REFRESH=0                 # 1 = 'apply --refresh': download every list
 TABLE="geoban"
 LOCK="${GEOBAN_LOCK:-/run/geoban.lock}"
 # ISO 3166 code -> country name table shipped with tzdata (on nearly every system)
@@ -172,9 +180,11 @@ load_config() {
 }
 
 # ----------------------------------------------------------------- lists ----
-# Every list is downloaded completely and checked before anything is built. One
-# bad list stops the whole run: a file cut in the middle of a line could turn
-# 1.2.3.0/24 into 1.2.3.0/2 and block a large part of the Internet.
+# Every list is downloaded completely and checked before anything is built. A
+# bad list is never used: a file cut in the middle of a line could turn
+# 1.2.3.0/24 into 1.2.3.0/2 and block a large part of the Internet. If a download
+# fails, the stored copy from an earlier run is used; without one, the run stops
+# (exception: a country the source has no IPv6 list for, see prepare).
 PARALLEL=4                # downloads at the same time
 TRIES=3                   # attempts per list
 WORK=""; PIDS=()
@@ -218,7 +228,7 @@ fetch_job() { # $1 = url, $2 = file base; background job: leaves $2.zone + $2.ok
   mv "$base.err.tmp" "$base.err"
 }
 
-download_all() { # arguments: "cc fam" pairs; files end up in $WORK/<cc>.<fam>.zone
+download_all() { # arguments: "cc fam" pairs; leaves $WORK/<cc>.<fam>.zone + .ok, or .err + .code
   local -a queue=("$@") running=() next=()
   local total=$# done_n=0 i=0 job base start=$SECONDS t0 shown=-1 tty=0 names
   local -A pid_of=() began=()
@@ -239,11 +249,13 @@ download_all() { # arguments: "cc fam" pairs; files end up in $WORK/<cc>.<fam>.z
       wait "${pid_of[$job]}" || true
       base="$WORK/${job% *}.${job#* }"
       (( tty )) && printf '\r\033[K' >&2
-      if [[ ! -e $base.ok ]]; then
-        die "download failed: ${job% *} IPv${job#* } ($(tail -n 1 "$base.err" 2>/dev/null || echo 'job was killed')); nothing was changed"
-      fi
       done_n=$(( done_n + 1 )); t0=${began[$job]}
-      say "[$done_n/$total] ${job% *} IPv${job#* } downloaded ($(wc -l <"$base.zone") ranges, $(( SECONDS - t0 )) s)"
+      if [[ -e $base.ok ]]; then
+        say "[$done_n/$total] ${job% *} IPv${job#* } downloaded ($(wc -l <"$base.zone") ranges, $(( SECONDS - t0 )) s)"
+      else                          # prepare decides: stored copy, no IPv6 list, or stop
+        [[ -e $base.err ]] || echo "job was killed" >"$base.err"
+        say "[$done_n/$total] ${job% *} IPv${job#* } download FAILED: $(tail -n 1 "$base.err")"
+      fi
     done
     running=("${next[@]}")
     (( done_n < total )) || break
@@ -255,7 +267,32 @@ download_all() { # arguments: "cc fam" pairs; files end up in $WORK/<cc>.<fam>.z
     sleep 0.2
   done
   PIDS=()
-  say "all lists downloaded in $(( SECONDS - start )) s"
+  say "downloads finished in $(( SECONDS - start )) s"
+}
+
+cache_file() { echo "$CACHE_DIR/$1.$2.zone"; }       # $1 = country code, $2 = 4|6
+
+cache_age() { # $1 = file -> age in whole days (fails if missing)
+  local m
+  m=$(stat -c %Y "$1" 2>/dev/null) || return 1
+  echo $(( ( $(date +%s) - m ) / 86400 ))
+}
+
+save_cache() { # store the lists this run downloaded and used; drop countries no longer configured
+  local job f keep=" "
+  for job in "$@"; do keep+="${job/ /.}.zone "; done
+  ( umask 022; mkdir -p "$CACHE_DIR" ) || { say "warning: cannot create $CACHE_DIR, lists not stored"; return 0; }
+  for job in "$@"; do
+    f="$WORK/${job/ /.}.zone"
+    [[ -e ${f%.zone}.ok ]] || continue                 # not downloaded this time
+    # copy, then rename: a crash never leaves a half-written list behind
+    { install -m 644 "$f" "$CACHE_DIR/.new" && mv -f "$CACHE_DIR/.new" "$CACHE_DIR/${job/ /.}.zone"; } \
+      || say "warning: could not store the ${job% *} IPv${job#* } list"
+  done
+  for f in "$CACHE_DIR"/*.zone; do
+    [[ -e $f && $keep != *" ${f##*/} "* ]] && rm -f -- "$f"
+  done
+  return 0
 }
 
 zone_list() { # $1 = country code, $2 = 4|6, $3 = file ; prints its sorted unique CIDRs
@@ -382,14 +419,55 @@ prepare() { # fills V4[cc], V6[cc]; call make_work first
     jobs+=("$cc 4")
     [[ $IPV6 == yes ]] && jobs+=("$cc 6")
   done
-  if [[ -z $LOCAL_DIR ]]; then
-    need curl
-    download_all "${jobs[@]}"
+  JOBS=("${jobs[@]}")
+  declare -gA SRC=()             # where each list comes from: dl, cache, none (no IPv6 list) or a path
+  if [[ -n $LOCAL_DIR ]]; then
+    for job in "${jobs[@]}"; do SRC[$job]="$LOCAL_DIR/v${job#* }/${job% *}.zone"; done
+  else
+    local -a get=()
+    local age oldest=-1
+    for job in "${jobs[@]}"; do
+      age=$(cache_age "$(cache_file "${job% *}" "${job#* }")") || age=""
+      if (( ! REFRESH )) && [[ -n $age ]] && (( age < CACHE_DAYS )); then
+        SRC[$job]=cache; (( age > oldest )) && oldest=$age
+      else
+        get+=("$job")
+      fi
+    done
+    if (( ${#get[@]} < ${#jobs[@]} )); then
+      if (( oldest == 0 )); then age="downloaded today"; else age="up to $oldest day(s) old"; fi
+      say "using $(( ${#jobs[@]} - ${#get[@]} )) stored list(s), $age (download again: sudo geoban apply --refresh)"
+    fi
+    if (( ${#get[@]} )); then
+      need curl
+      download_all "${get[@]}"
+      for job in "${get[@]}"; do
+        file="$WORK/${job/ /.}"
+        if [[ -e $file.ok ]]; then SRC[$job]=dl; continue; fi
+        cc=${job% *}; fam=${job#* }
+        age=$(cache_age "$(cache_file "$cc" "$fam")") || age=""
+        if [[ -n $age ]] && (( age <= STALE_DAYS )); then
+          say "warning: using the stored $cc IPv$fam list from $age day(s) ago instead"
+          SRC[$job]=cache
+        elif [[ $fam == 6 && $(cat "$file.code" 2>/dev/null) == 404 ]]; then
+          # the source has no IPv6 list for some countries (e.g. kp, er): nothing to block there
+          say "warning: no IPv6 list for '$cc' at the source; IPv6 from $cc is not blocked"
+          SRC[$job]=none
+        else
+          die "download failed: $cc IPv$fam ($(tail -n 1 "$file.err")) and no stored copy; nothing was changed"
+        fi
+      done
+    fi
   fi
   say "checking lists..."
   for job in "${jobs[@]}"; do
     cc=${job% *}; fam=${job#* }
-    if [[ -n $LOCAL_DIR ]]; then file="$LOCAL_DIR/v$fam/$cc.zone"; else file="$WORK/$cc.$fam.zone"; fi
+    case ${SRC[$job]} in
+      dl)    file="$WORK/$cc.$fam.zone" ;;
+      cache) file=$(cache_file "$cc" "$fam") ;;
+      none)  V6[$cc]=""; continue ;;
+      *)     file=${SRC[$job]} ;;
+    esac
     if [[ $fam == 4 ]]; then V4[$cc]=$(zone_list "$cc" 4 "$file"); else V6[$cc]=$(zone_list "$cc" 6 "$file"); fi
   done
 }
@@ -588,6 +666,7 @@ cmd_apply() {
   nft -f "$live"    || die "loading the ruleset failed"     # atomic: all or nothing
   mkdir -p "$STATE_DIR"
   install -m 600 "$boot" "$RULES"                           # reloaded at boot by geoban.service
+  [[ -n $LOCAL_DIR ]] || save_cache "${JOBS[@]}"            # only lists that were checked and loaded
 
   # after 'geoban remove' the units are disabled; apply turns them back on
   # (only when the installer created them, so test runs never touch systemd)
@@ -602,8 +681,8 @@ cmd_apply() {
 
   local cc n4=0 n6=0
   for cc in $COUNTRIES; do
-    n4=$(( n4 + $(printf '%s\n' "${V4[$cc]}" | wc -l) ))
-    [[ $IPV6 == yes ]] && n6=$(( n6 + $(printf '%s\n' "${V6[$cc]}" | wc -l) ))
+    n4=$(( n4 + $(grep -c . <<<"${V4[$cc]}" || true) ))
+    [[ $IPV6 == yes ]] && n6=$(( n6 + $(grep -c . <<<"${V6[$cc]}" || true) ))
   done
   log "active. countries: $COUNTRIES | IPv4 ranges: $n4 | IPv6 ranges: $n6 | ports: $PORTS | mode: $MODE"
   [[ $MODE == count ]] && log "count mode: nothing is blocked yet. Set MODE=\"drop\" and run apply again."
@@ -682,6 +761,10 @@ if [[ ${1:-} == ips ]]; then
     else die "usage: geoban ips [country code] [--plain]"; fi
   done
   cmd_ips "$cc" "$plain"; exit
+fi
+if [[ ${1:-} == apply && $# -eq 2 ]]; then
+  [[ $2 == --refresh ]] || die "usage: geoban apply [--refresh]"
+  REFRESH=1; set -- apply
 fi
 [[ $# -le 1 ]] || die "too many arguments (see geoban --help)"
 case "${1:-}" in

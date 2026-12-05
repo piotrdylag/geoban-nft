@@ -67,6 +67,8 @@ if (( UNINSTALL )); then
     "$UNIT_DIR/geoban-ips.service" "$UNIT_DIR/geoban-ips.timer" "$UNIT_DIR/geoban-ips-shutdown.service" \
     /var/log/geoban/ips.txt /var/log/geoban/.ips.new
   rmdir /var/log/geoban 2>/dev/null || true
+  rm -rf -- /var/lib/geoban/lists                 # stored country lists (public data)
+  rmdir /var/lib/geoban 2>/dev/null || true
   command -v systemctl >/dev/null 2>&1 && systemctl daemon-reload
   echo "Removed $BIN, its completion and the systemd units."
   echo "Kept $CONF - delete $CONF_DIR manually if you don't need it."
@@ -307,7 +309,7 @@ Description=Refresh GeoIP country lists
 
 [Service]
 Type=oneshot
-ExecStart=$BIN apply
+ExecStart=$BIN apply --refresh
 EOF
 
 cat > $UNIT_DIR/geoban-update.timer <<'EOF'

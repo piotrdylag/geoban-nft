@@ -83,7 +83,8 @@ it installs the command and units without asking the questions again.
 
 | Command | What it does |
 |---|---|
-| `sudo geoban apply` | download lists, validate, load rules, save for boot |
+| `sudo geoban apply` | load rules (stored lists, downloads only what is missing), save for boot |
+| `sudo geoban apply --refresh` | the same, but download every list again |
 | `sudo geoban print` | build and print the ruleset, change nothing |
 | `sudo geoban status` | per-country table of blocked (or counted) connections |
 | `sudo geoban ips [cc] [--plain]` | list the source IPs that matched (needs `TRACK_IPS="yes"`) |
@@ -91,8 +92,11 @@ it installs the command and units without asking the questions again.
 | `geoban countries [name]` | list or search country codes, e.g. `geoban countries korea` |
 | `geoban --help` / `--version` | help, installed version |
 
-`apply` and `print` download four lists at a time and show progress. Expect from a few
-seconds to a few minutes, depending on the number of countries and the download server.
+Country lists are stored in `/var/lib/geoban/lists/` once they have passed all checks.
+`apply` reuses lists younger than 7 days, so changing `MODE`, `ALLOW` or `PORTS` takes
+about a second, and adding a country downloads only that country. The weekly timer runs
+`apply --refresh`. Downloads run four at a time with progress; expect a few seconds to
+a few minutes, depending on the number of countries and the download server.
 
 Change settings: `sudo vim /etc/geoban/geoban.conf && sudo geoban apply`.
 
@@ -144,7 +148,7 @@ personal data under the GDPR.
 ```bash
 cd geoban-nft && git pull
 sudo bash geoban-setup.sh               # keep the config -> reinstalls command and units
-sudo bash geoban-setup.sh --uninstall   # removes rules, command, units; keeps the config
+sudo bash geoban-setup.sh --uninstall   # removes rules, command, units, stored lists; keeps the config
 ```
 
 Manual rollback: `sudo nft delete table inet geoban`.
@@ -159,7 +163,10 @@ Manual rollback: `sudo nft delete table inet geoban`.
 - `ALLOW` addresses are accepted before any block rule.
 - The ruleset is validated with `nft -c` and loaded atomically.
 - Every list must download completely and contain only valid networks of a plausible
-  size. If one list fails (after 3 attempts), nothing is changed.
+  size. If a download fails (after 3 attempts), the stored copy is used, up to 30 days
+  old, with a warning; without one, nothing is changed.
+- Some countries have no IPv6 list at ipdeny (e.g. `kp`, `er`). geoban warns and blocks
+  only their IPv4 ranges.
 - Uses its own table (`inet geoban`), so it does not touch UFW, CrowdSec or Docker rules.
 - Config must be root-owned and not group/other writable (it is sourced as shell).
 
