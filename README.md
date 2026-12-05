@@ -21,10 +21,11 @@ which per-IP tools such as fail2ban or CrowdSec scenarios never catch.
 |---|---|---|
 | Ubuntu 24.04 | public VPS | installer, `count` mode with real traffic from several countries, `drop` mode (rules loaded, SSH access kept), weekly refresh through systemd, rules loaded after reboot |
 | AlmaLinux 9 | public VPS, SELinux enforcing | installer, list download and stored lists, `count` mode, `drop` mode confirmed from outside (blocked countries time out), rules and IP list kept after reboot, no SELinux denials |
+| AlmaLinux 10 | public VPS, nftables 1.1.5, SELinux enforcing, firewalld | installer, stored lists, `count` mode, `drop` mode confirmed from outside with firewalld running, firewalld reload and restart keep geoban's rules, weekly refresh and IP list save through systemd, rules and IP list kept after reboot, no SELinux denials |
 | Debian 12 | public VPS, nftables 1.0.6, mawk | installer, stored lists, `count` mode, `drop` mode confirmed from outside, IP list, weekly refresh and IP list save through systemd, rules and IP list kept after reboot |
 | Ubuntu 26.04 | WSL, network namespaces | `apply`, `count`, `drop`, `remove`, IPv4 + IPv6, `ALLOW`, port mode, counters, boot file reload, broken downloads, stored lists |
 
-Not yet tested: Debian 13, EL 10. Reports are welcome.
+Not yet tested: Debian 13. Reports are welcome.
 
 ## Quick start
 
@@ -169,7 +170,9 @@ Manual rollback: `sudo nft delete table inet geoban`.
   old, with a warning; without one, nothing is changed.
 - Some countries have no IPv6 list at ipdeny (e.g. `kp`, `er`). geoban warns and blocks
   only their IPv4 ranges.
-- Uses its own table (`inet geoban`), so it does not touch UFW, CrowdSec or Docker rules.
+- Uses its own table (`inet geoban`), so it does not touch UFW, firewalld, CrowdSec or Docker
+  rules. geoban runs first: its drops are final, but `ALLOW` does not open ports in firewalld
+  or UFW.
 - Config must be root-owned and not group/other writable (it is sourced as shell).
 
 **Before using `drop`:** allow-list your own IP, monitoring, and payment or
