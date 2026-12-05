@@ -20,9 +20,10 @@ which per-IP tools such as fail2ban or CrowdSec scenarios never catch.
 | OS | Environment | What was tested |
 |---|---|---|
 | Ubuntu 24.04 | public VPS | installer, `count` mode with real traffic from several countries, `drop` mode (rules loaded, SSH access kept), weekly refresh through systemd, rules loaded after reboot |
-| Ubuntu 26.04 | WSL, network namespaces | `apply`, `count`, `drop`, `remove`, IPv4 + IPv6, `ALLOW`, port mode, counters, boot file reload, broken downloads |
+| AlmaLinux 9 | public VPS, SELinux enforcing | installer, list download and stored lists, `count` mode, `drop` mode confirmed from outside (blocked countries time out), rules and IP list kept after reboot, no SELinux denials |
+| Ubuntu 26.04 | WSL, network namespaces | `apply`, `count`, `drop`, `remove`, IPv4 + IPv6, `ALLOW`, port mode, counters, boot file reload, broken downloads, stored lists |
 
-Not yet tested: Debian 12, EL. Reports are welcome.
+Not yet tested: Debian 12, EL 10. Reports are welcome.
 
 ## Quick start
 
