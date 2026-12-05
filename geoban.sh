@@ -213,10 +213,11 @@ fetch_job() { # $1 = url, $2 = file base; background job: leaves $2.zone + $2.ok
   local url=$1 base=$2 try rc code cpid=""
   trap '[[ -z $cpid ]] || kill "$cpid" 2>/dev/null; exit 1' TERM
   for (( try = 1; try <= TRIES; try++ )); do
-    (( try == 1 )) || sleep 2
+    (( try == 1 )) || sleep $(( try * try * 2 ))   # 8 s, then 18 s: give a busy server time
     rm -f "$base.zone"                # never continue a partial file: start from zero
-    # HTTP/1.1: the server cut some HTTP/2 transfers short (curl error 92)
-    curl -fsS --http1.1 --connect-timeout 15 --speed-limit 100 --speed-time 30 --max-time 300 \
+    # HTTP/1.1: the server cut some HTTP/2 transfers short (curl error 92).
+    # --connect-timeout includes the TLS handshake, which took 6-11 s at ipdeny.com
+    curl -fsS --http1.1 --connect-timeout 60 --speed-limit 100 --speed-time 30 --max-time 300 \
       -o "$base.zone" -w '%{http_code}' "$url" >"$base.code" 2>"$base.err.tmp" &
     cpid=$!
     rc=0; wait "$cpid" || rc=$?
